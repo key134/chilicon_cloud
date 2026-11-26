@@ -80,7 +80,7 @@ class ChiliconCloud:
                     f"Chilicon login returned HTTP {response.status} instead of a redirect"
                 )
             location = response.headers.get("Location")
-            if location != f"/installation/{self.installation_hash}":
+            if location not in (f"/installation/{self.installation_hash}", "/dashboard"):
                 if not location:
                     destination = "missing Location header"
                 elif location == "/login":
@@ -91,6 +91,21 @@ class ChiliconCloud:
                     f"Chilicon login did not redirect to the configured installation "
                     f"(HTTP {response.status}, {destination})"
                 )
+        if location == "/dashboard":
+            # Installer login lands on a dashboard where the site is selected.
+            for path, page in (
+                ("/dashboard", "dashboard"),
+                (f"/installation/{self.installation_hash}", "installation"),
+            ):
+                async with self.session.get(
+                    f"{CHILICON_URL}{path}",
+                    allow_redirects=False,
+                    timeout=REQUEST_TIMEOUT,
+                ) as response:
+                    if response.status != 200:
+                        raise CloudError(
+                            f"Chilicon Installer {page} returned HTTP {response.status}"
+                        )
         self._authenticated = True
 
     async def _fetch(self, today: str) -> Production:

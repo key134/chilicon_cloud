@@ -232,6 +232,22 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
         for entity_id in (DAILY, POWER, LIFETIME):
             self.assertEqual(self.state(entity_id).state, "unavailable")
 
+    async def test_installer_login_opens_configured_installation(self):
+        self.session.post.return_value = response(302, location="/dashboard")
+        self.session.get.side_effect = [
+            response(content_type="text/html"),
+            response(content_type="text/html"),
+            production(),
+        ]
+
+        await self.setup_chilicon()
+
+        urls = [call.args[0] for call in self.session.get.call_args_list]
+        base = self.coordinator.CHILICON_URL
+        self.assertEqual(urls[:2], [f"{base}/dashboard", f"{base}{LOGIN_LOCATION}"])
+        self.assertTrue(urls[2].startswith(f"{base}/ajax/fetchOwnerUpdate?today="))
+        self.assertAlmostEqual(float(self.state(DAILY).state), 1.0185814291177082)
+
     async def test_failed_login_at_startup_can_recover(self):
         self.session.post.return_value = response(302, location="/login")
         with self.assertLogs(self.coordinator.__name__, level="ERROR") as logs:

@@ -6,6 +6,8 @@ This custom Home Assistant integration exposes production data from [Chilicon](h
 
 Copy `__init__.py`, `const.py`, `coordinator.py`, `sensor.py` and `manifest.json` into `<config_dir>/custom_components/chilicon_cloud/`. For an existing installation, keep the same YAML credentials and installation hash.
 
+The integration supports **System Owner** login directly to the configured installation and **Installer** login via the dashboard. In either view, the configured account needs access to the installation identified by `installation_hash`.
+
 ```yaml
 chilicon_cloud:
   username: me@example.com
