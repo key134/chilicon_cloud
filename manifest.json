@@ -4,7 +4,7 @@
   "documentation": "https://github.com/mww/chilicon-cloud",
   "dependencies": [],
   "codeowners": ["@mww"],
-  "config_flow": false,
+  "config_flow": true,
   "requirements": [],
   "iot_class": "cloud_polling",
   "version": "2022.03.1"

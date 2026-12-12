@@ -4,7 +4,7 @@ This custom Home Assistant integration exposes production data from [Chilicon](h
 
 ### Installation and upgrade
 
-Copy `__init__.py`, `const.py`, `coordinator.py`, `sensor.py` and `manifest.json` into `<config_dir>/custom_components/chilicon_cloud/`. For an existing installation, keep the same YAML credentials and installation hash.
+Copy the `translations` directory and `__init__.py`, `config_flow.py`, `const.py`, `coordinator.py`, `sensor.py` and `manifest.json` into `<config_dir>/custom_components/chilicon_cloud/`. For an existing installation, keep the same YAML credentials and installation hash. Home Assistant automatically creates a config entry for device registration. The entry stores an installation digest and leaves credentials in YAML.
 
 The integration supports **System Owner** login directly to the configured installation and **Installer** login via the dashboard. In either view, the configured account needs access to the installation identified by `installation_hash`.
 
@@ -20,7 +20,7 @@ Check the configuration and restart Home Assistant. Then verify the following.
 1. Under **Settings → Devices & services → Entities**, confirm there is one daily entity with the original entity ID and existing registry settings. Verify the power sensor is available and the lifetime sensor is registered but disabled by default.
 2. Under **Developer tools → Actions**, run the action below with the daily or power entity. Confirm both report the same new `last_successful_poll`. Compare daytime power against the cloud dashboard after converting kW to W.
 3. Under **Developer tools → Statistics**, confirm the original daily energy series continues. After midnight, check that the daily reading falls with the new day's samples and that yesterday's energy is counted once in the Energy dashboard.
-4. To inspect lifetime energy, enable its entity in the registry and restart so YAML discovery loads it. Check the raw value across several daylight polls and day boundaries.
+4. To inspect lifetime energy, enable its entity in the registry. Check the raw value across several daylight polls and day boundaries.
 
 ### Entities
 
@@ -38,7 +38,7 @@ The raw lifetime field agrees approximately with the dashboard in kWh but has be
 
 ### Refresh and availability
 
-The coordinator polls every 15 minutes. The standard action requests an immediate refresh or joins a poll already in progress. One validated response updates all enabled sensors.
+The coordinator polls every 15 minutes. The standard action requests an immediate refresh or joins a poll already in progress. All enabled sensors share one poll.
 
 ```yaml
 action: homeassistant.update_entity
@@ -46,7 +46,18 @@ data:
   entity_id: sensor.chilicon_solar_energy_daily_generated
 ```
 
-The client uses finite HTTP timeouts and retries a rejected session once after logging in again. A failed request or invalid snapshot makes the enabled sensors unavailable until a successful poll. A valid response with zero power or unchanged readings still counts as a successful poll.
+The client uses finite HTTP timeouts and retries a rejected session once after logging in again. A failed owner request or invalid snapshot makes the enabled sensors unavailable until a successful poll. A valid response with zero power or unchanged readings still counts as a successful poll.
+
+### Installer telemetry
+
+System Owner sessions use only the owner production endpoint, even when it reports zero. No mode change is required. Installer sessions fetch one additional history for the entire array on each poll. Home Assistant and the installation must use the same local time zone.
+
+- **Reporting inverters** (`sensor.chilicon_reporting_inverters`) counts unique inverters with a sample in the ten minutes before the poll, including zero output. A successful empty history gives zero. A failed request makes the count unavailable.
+- **Power** and **Last communication** are disabled by default on each inverter device. Open **Settings → Devices & services → Chilicon Cloud** and select a device to enable them. Devices appear as readings arrive. Names show the inverter ID in hexadecimal.
+- **Last communication** is the time of the newest output sample in today's history. It remains visible when power goes stale and becomes unavailable when there is no sample for the day. The timestamp does not establish when the gateway last contacted the cloud.
+- **Power** is unavailable for stale or missing readings. Negative output counts as zero. Only when site power is zero does the integration substitute the sum of fresh readings. Missing inverters can cause an undercount. Both energy sensors always use owner data.
+
+If history fails or the session returns to System Owner mode, the installation sensors keep their owner readings and existing installer entities become unavailable.
 
 The `last_successful_poll` attribute records when Home Assistant accepted the response. The inspected payload contains five-minute slots and two numeric values. It supplies no trustworthy timestamp for the latest underlying production measurement. A slot position describes its nominal period, and a `-1` slot can indicate either a future interval or no production. Repeated data alone cannot establish whether cloud readings are stale.
 

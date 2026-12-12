@@ -10,6 +10,7 @@ from sys import float_info
 
 import aiohttp
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt
@@ -22,6 +23,14 @@ REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=10)
 
 
 @dataclass(frozen=True)
+class InverterReading:
+    """Latest sample today, with power omitted when stale."""
+
+    last_seen: datetime
+    power: float | None
+
+
+@dataclass(frozen=True)
 class Production:
     """Validated production readings and the local poll completion time."""
 
@@ -29,6 +38,15 @@ class Production:
     power: float
     lifetime_energy: float
     polled_at: datetime
+    installer: bool
+    inverters: dict[int, InverterReading] | None
+
+    @property
+    def reporting(self) -> int | None:
+        """Count fresh samples, including zero output."""
+        if self.inverters is None:
+            return None
+        return sum(row.power is not None for row in self.inverters.values())
 
 
 class CloudError(Exception):
@@ -46,6 +64,38 @@ def _nonnegative(value: object, field: str) -> float:
     raise CloudError(f"Invalid {field} in Chilicon response")
 
 
+def _inverter_readings(readings: object, now: datetime) -> dict[int, InverterReading]:
+    """Keep today’s newest sample per inverter and expire power after ten minutes."""
+    if not isinstance(readings, list):
+        raise CloudError("Invalid inverter history")
+    # Chilicon encodes site-local wall time as seconds since January 1, 2000.
+    epoch = datetime(2000, 1, 1)
+    seconds = (now.replace(tzinfo=None) - epoch).total_seconds()
+    midnight = (datetime.combine(now.date(), datetime.min.time()) - epoch).total_seconds()
+    latest: dict[int, tuple[float, float]] = {}
+    for row in readings:
+        if not isinstance(row, list) or len(row) != 3:
+            continue
+        timestamp, watts, inverter = row
+        if type(inverter) is not int or type(timestamp) not in (int, float):
+            continue
+        if not midnight <= timestamp <= seconds:
+            continue
+        if type(watts) not in (int, float) or not -float_info.max <= watts <= float_info.max:
+            continue
+        if inverter not in latest or timestamp >= latest[inverter][0]:
+            latest[inverter] = (timestamp, max(0.0, watts))
+    if readings and not latest:
+        raise CloudError("No valid inverter rows")
+    return {
+        inverter: InverterReading(
+            (epoch + timedelta(seconds=timestamp)).replace(tzinfo=now.tzinfo),
+            watts if seconds - timestamp <= 600 else None,
+        )
+        for inverter, (timestamp, watts) in latest.items()
+    }
+
+
 class ChiliconCloud:
     """Access the cloud using a dedicated cookie session."""
 
@@ -61,6 +111,7 @@ class ChiliconCloud:
         self.password = password
         self.installation_hash = installation_hash
         self._authenticated = False
+        self._installer = False
 
     async def _login(self) -> None:
         async with self.session.post(
@@ -106,11 +157,12 @@ class ChiliconCloud:
                         raise CloudError(
                             f"Chilicon Installer {page} returned HTTP {response.status}"
                         )
+        self._installer = location == "/dashboard"
         self._authenticated = True
 
-    async def _fetch(self, today: str) -> Production:
+    async def _get_json(self, query: str) -> object:
         async with self.session.get(
-            f"{CHILICON_URL}/ajax/fetchOwnerUpdate?today={today}",
+            f"{CHILICON_URL}/ajax/{query}",
             headers={"Referer": f"{CHILICON_URL}/installation/{self.installation_hash}"},
             allow_redirects=False,
             timeout=REQUEST_TIMEOUT,
@@ -126,10 +178,12 @@ class ChiliconCloud:
             if response.status != 200:
                 raise CloudError(f"Chilicon update returned HTTP {response.status}")
             try:
-                payload = await response.json()
+                return await response.json()
             except (aiohttp.ContentTypeError, ValueError):
                 raise CloudError("Chilicon update did not return valid JSON") from None
 
+    async def _fetch(self, today: str) -> Production:
+        payload = await self._get_json(f"fetchOwnerUpdate?today={today}")
         if not isinstance(payload, list) or len(payload) != 3:
             raise CloudError("Chilicon update did not return three production fields")
         day_data, lifetime, current = payload
@@ -151,14 +205,36 @@ class ChiliconCloud:
                 ) from None
 
         power = _nonnegative(current, "current") * 1000
+        lifetime_energy = _nonnegative(lifetime, "lifetime")
+        readings = None
+        if self._installer:
+            try:
+                readings = await self._get_json(
+                    f"fetchData?selection=p_out_avg&lastDay={today}&timeSpan=1&aggregateView=none"
+                )
+            except (CloudError, aiohttp.ClientError, TimeoutError):
+                _LOGGER.debug("Inverter readings unavailable, retaining owner power")
+
         polled_at = dt.now()
         if polled_at.date().isoformat() != today:
             raise CloudError("Chilicon update crossed midnight for the requested day")
+        inverters = None
+        if readings is not None:
+            try:
+                inverters = _inverter_readings(readings, polled_at)
+                if power == 0:
+                    power = _nonnegative(
+                        sum(row.power or 0 for row in inverters.values()), "inverter power"
+                    )
+            except CloudError:
+                _LOGGER.debug("Invalid inverter readings, retaining owner power")
         return Production(
             _nonnegative(daily_energy, "daily energy"),
             _nonnegative(power, "power"),
-            _nonnegative(lifetime, "lifetime"),
+            lifetime_energy,
             polled_at,
+            self._installer,
+            inverters,
         )
 
     async def fetch_data(self) -> Production:
@@ -187,11 +263,11 @@ class ChiliconCloud:
 class ChiliconCoordinator(DataUpdateCoordinator[Production]):
     """Coordinate all production entities for a YAML installation."""
 
-    def __init__(self, hass: HomeAssistant, cloud: ChiliconCloud) -> None:
+    def __init__(self, hass: HomeAssistant, cloud: ChiliconCloud, entry: ConfigEntry) -> None:
         super().__init__(
             hass,
             _LOGGER,
-            config_entry=None,
+            config_entry=entry,
             name="Chilicon Cloud",
             update_interval=UPDATE_INTERVAL,
         )

@@ -72,6 +72,7 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
         self.hass = hass = HomeAssistant(str(config_dir))
         loader.async_setup(hass)
         hass.config_entries = ConfigEntries(hass, CONFIG)
+        await hass.config_entries.async_initialize()
         self.addAsyncCleanup(hass.async_stop, force=True)
         self.assertTrue(await async_load_base_functionality(hass))
         self.assertTrue(await async_setup_component(hass, "homeassistant", {}))
@@ -105,6 +106,10 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
         self.assertCountEqual(self.hass.states.async_entity_ids("sensor"), [DAILY, POWER])
         entry = self.registry.async_get(DAILY)
         self.assertEqual(entry.id, original.id)
+        config_entry, = self.hass.config_entries.async_entries(DOMAIN)
+        self.assertEqual(entry.config_entry_id, config_entry.entry_id)
+        self.assertEqual(config_entry.unique_id, DIGEST)
+        self.assertEqual(dict(config_entry.data), {})
         self.assertEqual(entry.unique_id, f"{DIGEST}_daily_energy")
         self.assertEqual(self.registry.async_get(POWER).unique_id, f"{DIGEST}_power")
         lifetime = self.registry.async_get(LIFETIME)
@@ -124,6 +129,16 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
         self.session_factory.assert_called_once_with(self.hass)
         self.session.post.assert_called_once()
         self.session.get.assert_called_once()
+
+    async def test_reload_reuses_entry_and_owner_does_not_fetch_history(self):
+        self.session.get.return_value = production(current=0)
+        await self.setup_chilicon()
+        config_entry, = self.hass.config_entries.async_entries(DOMAIN)
+        self.assertTrue(await self.hass.config_entries.async_reload(config_entry.entry_id))
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.session.get.call_count, 2)
+        self.assertEqual(float(self.state(POWER).state), 0)
+        self.assertIsNone(self.state("sensor.chilicon_reporting_inverters"))
 
     async def test_manual_refresh_from_each_sensor_updates_all_three(self):
         await self.setup_chilicon(enable_lifetime=True)
@@ -238,6 +253,7 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
             response(content_type="text/html"),
             response(content_type="text/html"),
             production(),
+            response(payload=[]),
         ]
 
         await self.setup_chilicon()
@@ -290,6 +306,87 @@ class TestChiliconSensor(IsolatedAsyncioTestCase):
                 self.assertEqual(float(self.state(POWER).state), 0)
                 self.assertAlmostEqual(float(self.state(LIFETIME).state), LIFETIME_KWH)
         self.session.post.assert_called_once()
+
+    async def test_owner_zero_skips_inverter_history_after_installer_session(self):
+        self.session.post.side_effect = [
+            response(302, location="/dashboard"), response(302, location=LOGIN_LOCATION),
+        ]
+        self.session.get.side_effect = [
+            response(), response(), production(), response(payload=[]),
+            response(401), production(current=0),
+        ]
+        await self.setup_chilicon()
+        await self.refresh(POWER)
+        self.assertEqual(float(self.state(POWER).state), 0)
+        self.assertEqual(self.session.get.call_count, 6)
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "unavailable")
+        for call in self.session.get.call_args_list[4:]:
+            self.assertNotIn("/ajax/fetchData", call.args[0])
+
+    async def test_installer_zero_power_uses_recent_inverter_data(self):
+        self.session.post.return_value = response(302, location="/dashboard")
+        now = datetime(2026, 12, 12, 11, 19, 30, tzinfo=timezone.utc)
+        self.enterContext(patch.object(self.coordinator.dt, "now", return_value=now))
+        rows = [
+            [850389425, 171.874, 1], [850389160, 200, 1],
+            [850389411, 76.231, -2], [850389200, 120, 3],
+            [850389410, -1, 3], [850388900, 300, 4],
+            [850390000, 400, 5], [None, 500, 6],
+        ]
+        self.session.get.side_effect = [
+            response(), response(),
+            production([12000], current=0), response(payload=rows),
+            production([12000], current=0), response(503),
+        ]
+        await self.setup_chilicon(enable_lifetime=True)
+        self.assertIn("fetchData?selection=p_out_avg&lastDay=2026-12-12",
+                      self.session.get.call_args.args[0])
+        self.assertAlmostEqual(float(self.state(POWER).state), 248.105)
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "3")
+        self.assertEqual(self.session.get.call_count, 4)
+        devices = set()
+        for inverter in (1, -2, 3, 4):
+            for field in ("power", "last_seen"):
+                uid = f"{DIGEST}_inverter_{inverter}_{field}"
+                entity_id = self.registry.async_get_entity_id("sensor", DOMAIN, uid)
+                entry = self.registry.async_get(entity_id)
+                self.assertIsNotNone(entry.device_id)
+                self.assertTrue(entry.disabled)
+                devices.add(entry.device_id)
+        self.assertEqual(len(devices), 4)
+        await self.refresh(POWER)
+        self.assertEqual(float(self.state(POWER).state), 0)
+        self.assertEqual(float(self.state(DAILY).state), 1)
+        self.assertAlmostEqual(float(self.state(LIFETIME).state), LIFETIME_KWH)
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "unavailable")
+
+    async def test_late_discovery_and_stale_power_with_nonzero_owner(self):
+        now = datetime(2026, 12, 12, 11, 19, 30, tzinfo=timezone.utc)
+        self.enterContext(patch.object(self.coordinator.dt, "now", return_value=now))
+        self.session.post.return_value = response(302, location="/dashboard")
+        self.session.get.side_effect = [
+            response(), response(), production(), response(payload=[]),
+            production(current=2), response(payload=[[850389425, 171, 1]]),
+            production(current=2), response(payload=[[850388900, 130, 1]]),
+        ]
+        for field in ("power", "last_seen"):
+            self.registry.async_get_or_create(
+                "sensor", DOMAIN, f"{DIGEST}_inverter_1_{field}",
+                suggested_object_id=f"test_inverter_{field}",
+            )
+        await self.setup_chilicon()
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "0")
+        await self.refresh(POWER)
+        await self.hass.async_block_till_done()
+        self.assertEqual(float(self.state(POWER).state), 2000)
+        self.assertEqual(float(self.state("sensor.test_inverter_power").state), 171)
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "1")
+        await self.refresh(POWER)
+        self.assertEqual(self.state("sensor.test_inverter_power").state, "unavailable")
+        self.assertEqual(self.state("sensor.chilicon_reporting_inverters").state, "0")
+        self.assertEqual(self.state("sensor.test_inverter_last_seen").state,
+                         "2026-12-12T11:08:20+00:00")
+        self.assertEqual(self.session.get.call_count, 8)
 
     async def test_midnight_reset_and_unchanged_nighttime_data(self):
         before = datetime(2026, 11, 23, 23, 55, tzinfo=timezone.utc)
